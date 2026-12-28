@@ -1,0 +1,152 @@
+name: Build MRS Rulesets
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "LAN.yaml"
+      - "ADS.yaml"
+      - ".github/workflows/build-mrs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-mrs
+  cancel-in-progress: false
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate YAML rulesets (domain & ipcidr)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ipaddress
+          import re
+          import sys
+
+          def validate_domain_yaml(path):
+              pat = re.compile(
+                  r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+              )
+              seen = set()
+              bare_count = 0
+              with open(path, "r", encoding="utf-8") as f:
+                  lines = [ln.rstrip("\r\n") for ln in f]
+              if not lines or lines[0].strip() != "payload:":
+                  sys.exit(f"{path}: header pertama harus 'payload:'")
+              for idx, ln in enumerate(lines[1:], start=2):
+                  s = ln.strip()
+                  if not s or s.startswith("#"):
+                      continue
+                  if not s.startswith("- "):
+                      sys.exit(f"{path}:{idx}: format list tidak valid -> {ln!r}")
+                  val = s[2:].strip()
+                  if val.startswith("*.") and not (
+                      (ln.strip()[2:].startswith("'") and val.endswith("'"))
+                      or (ln.strip()[2:].startswith('"') and val.endswith('"'))
+                  ):
+                      sys.exit(f"{path}:{idx}: wildcard '*.' wajib di-quote -> {ln!r}")
+                  if (val.startswith("'") and val.endswith("'")) or (val.startswith('"') and val.endswith('"')):
+                      val = val[1:-1]
+                  if val.startswith("+."):
+                      core = val[2:]
+                  elif val.startswith("*."):
+                      core = val[2:]
+                  elif val.startswith("."):
+                      core = val[1:]
+                  else:
+                      core = val
+                      bare_count += 1
+                  if not pat.match(core):
+                      sys.exit(f"{path}:{idx}: domain tidak valid untuk behavior domain -> {val!r}")
+                  if val in seen:
+                      sys.exit(f"{path}:{idx}: entri duplikat -> {val!r}")
+                  seen.add(val)
+              print(f"{path}: OK ({len(seen)} entri unik, bare tanpa prefix={bare_count})")
+
+          def validate_ipcidr_yaml(path):
+              seen = set()
+              with open(path, "r", encoding="utf-8") as f:
+                  lines = [ln.rstrip("\r\n") for ln in f]
+              if not lines or lines[0].strip() != "payload:":
+                  sys.exit(f"{path}: header pertama harus 'payload:'")
+              for idx, ln in enumerate(lines[1:], start=2):
+                  s = ln.strip()
+                  if not s or s.startswith("#"):
+                      continue
+                  if not s.startswith("- "):
+                      sys.exit(f"{path}:{idx}: format list tidak valid -> {ln!r}")
+                  val = s[2:].strip().strip("'\"")
+                  net = ipaddress.ip_network(val, strict=False)
+                  if str(net) in seen:
+                      sys.exit(f"{path}:{idx}: CIDR duplikat -> {val!r}")
+                  seen.add(str(net))
+              print(f"{path}: OK ({len(seen)} CIDR unik)")
+
+          import os
+          if os.path.isfile("ADS.yaml"):
+              validate_domain_yaml("ADS.yaml")
+          if os.path.isfile("LAN.yaml"):
+              validate_ipcidr_yaml("LAN.yaml")
+          PY
+
+      - name: Download latest mihomo binary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          API_URL="https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
+          AUTH_HEADER=()
+          if [ -n "$GH_TOKEN" ]; then
+            AUTH_HEADER=(-H "Authorization: Bearer $GH_TOKEN")
+          fi
+          JSON="$(curl -fsSL "${AUTH_HEADER[@]}" "$API_URL")"
+          DL_URL="$(printf '%s' "$JSON" | jq -r '.assets[] | select(.name | test("^mihomo-linux-amd64-compatible-v.*\\.gz$")) | .browser_download_url' | head -n 1)"
+          if [ -z "$DL_URL" ] || [ "$DL_URL" = "null" ]; then
+            DL_URL="$(printf '%s' "$JSON" | jq -r '.assets[] | select(.name | test("^mihomo-linux-amd64-v[0-9]+\\.[0-9]+\\.[0-9]+\\.gz$")) | .browser_download_url' | head -n 1)"
+          fi
+          if [ -z "$DL_URL" ] || [ "$DL_URL" = "null" ]; then
+            echo "Gagal menemukan URL download mihomo linux-amd64"
+            exit 1
+          fi
+          echo "Downloading: $DL_URL"
+          curl -fsSL "$DL_URL" -o /tmp/mihomo.gz
+          gzip -df /tmp/mihomo.gz
+          chmod +x /tmp/mihomo
+          /tmp/mihomo -v
+
+      - name: Convert YAML to MRS
+        run: |
+          set -euo pipefail
+          if [ -f LAN.yaml ]; then
+            /tmp/mihomo convert-ruleset ipcidr yaml LAN.yaml LAN.mrs
+            test -s LAN.mrs
+          fi
+          if [ -f ADS.yaml ]; then
+            /tmp/mihomo convert-ruleset domain yaml ADS.yaml ADS.mrs
+            test -s ADS.mrs
+          fi
+          ls -lh *.mrs
+
+      - name: Commit and push MRS files
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          [ -f LAN.mrs ] && git add LAN.mrs
+          [ -f ADS.mrs ] && git add ADS.mrs
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update compiled .mrs rulesets"
+            git pull --rebase origin main
+            git push
+          else
+            echo "Tidak ada perubahan pada file .mrs"
+          fi
